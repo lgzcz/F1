@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>F1 大奖赛 · 赛季模式</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="screens">
+  <div class="screen" id="scr-menu">
+    <h1 class="title">F1 <span>GRAND PRIX</span></h1>
+    <p class="subtitle">10 站赛季 · 20 位车手 · 完整比赛规则</p>
+    <div class="menu-box">
+      <button id="btn-new">开始新赛季</button>
+      <button id="btn-cont" class="ghost">继续赛季</button>
+    </div>
+    <div class="help">
+      <p><b>操作说明</b></p>
+      <p>↑ 加速 &nbsp; ↓ 刹车 &nbsp; ← → 转向 &nbsp; C 切换视角(追尾/座舱)</p>
+      <p>驶入维修区(虚线处)自动进站，耗时 3 秒，进站后性能提升</p>
+      <p>赛道边缘与车辆碰撞会损伤赛车，损伤为 0 即报废</p>
+      <p>红旗 / 安全车 / 绿旗 均按 F1 规则随机触发</p>
+    </div>
+  </div>
+
+  <div class="screen" id="scr-weekend">
+    <h2 id="wk-round"></h2>
+    <div class="week-grid">
+      <div class="week-left">
+        <h3 id="wk-name"></h3>
+        <canvas id="wk-preview" width="320" height="240"></canvas>
+        <p id="wk-info"></p>
+      </div>
+      <div class="week-right">
+        <h4>车手积分榜</h4>
+        <div id="wk-standings"></div>
+      </div>
+    </div>
+    <button id="btn-quali">开始排位赛</button>
+  </div>
+
+  <div class="screen" id="scr-qresult">
+    <h2>排位赛成绩 · 正赛发车顺序</h2>
+    <div id="q-grid" class="grid-table"></div>
+    <button id="btn-race">开始正赛</button>
+  </div>
+
+  <div class="screen" id="scr-rresult">
+    <h2 id="rr-title">比赛成绩</h2>
+    <div id="rr-table" class="grid-table"></div>
+    <button id="btn-next">下一站</button>
+  </div>
+
+  <div class="screen" id="scr-champion">
+    <h2>赛季结束 · 年度冠军</h2>
+    <div id="ch-table" class="grid-table"></div>
+    <button id="btn-home">返回主菜单</button>
+  </div>
+</div>
+
+<script src="js/three.min.js"></script>
+<script src="js/tracks.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>
