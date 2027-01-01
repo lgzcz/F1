@@ -45,8 +45,8 @@ function disposeObject(obj) {
 /* ================= 车手名单 ================= */
 // d: [车手名, 实力]，玩家在绯红车队 2 号车，正常实力基准为 1.0
 const TEAMS = [
-  { n: '绯红车队', c: '#e10600', d: [['维斯康', 1.5], ['你', 1.0]] },
-  { n: '银隼车队', c: '#c8d3dd', d: [['阿玛尔', 1.01], ['勒格罗', 0.945]] },
+  { n: '绯红车队', c: '#e10600', d: [['维斯康', 2.0], ['你', 1.0]] },
+  { n: '银隼车队', c: '#c8d3dd', d: [['阿玛尔', 1.3], ['勒格罗', 0.945]] },
   { n: '深蓝车队', c: '#2560c8', d: [['岩本', 0.98], ['杜邦', 0.93]] },
   { n: '柠檬车队', c: '#e8c816', d: [['埃里克松', 0.955], ['莫雷诺', 0.915]] },
   { n: '翡翠车队', c: '#27a56a', d: [['川岛', 0.94], ['鲍威尔', 0.90]] },
@@ -54,11 +54,11 @@ const TEAMS = [
   { n: '橙风车队', c: '#f2791e', d: [['田中', 0.91], ['费尔南', 0.875]] },
   // 青蓝 / 玫瑰 / 铁灰：各去掉原第二车手（罗西 / 范德伯格 / 阿卜杜拉），
   // 接收来自暗金车队的三名强力车手
-  { n: '青蓝车队', c: '#22b8cf', d: [['诺瓦克', 1.02], ['伯格', 0.90]] },
-  { n: '玫瑰车队', c: '#ec4d8f', d: [['金田', 1.015], ['小林', 0.885]] },
+  { n: '青蓝车队', c: '#22b8cf', d: [['诺瓦克', 1.3], ['伯格', 0.90]] },
+  { n: '玫瑰车队', c: '#ec4d8f', d: [['金田', 1.3], ['小林', 0.885]] },
   { n: '铁灰车队', c: '#7a8288', d: [['奥孔乔', 1.01], ['谭恩', 0.87]] },
   // 暗金车队保留两名最强车手（22 位车手：11 支车队 × 2）
-  { n: '暗金车队', c: '#b8860b', d: [['霍尔', 1.03], ['马西莫', 1.025]] },
+  { n: '暗金车队', c: '#b8860b', d: [['霍尔', 2.0], ['马西莫', 1.8]] },
 ];
 
 /* ================= 工具 ================= */
@@ -317,9 +317,9 @@ class Game {
       if (this.flag === 'VSC') c.speed = Math.min(c.speed, mS * 0.72);
       this.moveCar(c, dt);
       this.trackConstraint(c, dt);
-      // 玩家进站触发：驶入内侧维修区虚线入口区域
+      // 玩家进站：进站不强制，需在入口缺口处手动打方向驶入维修区通道；直行即跳过
       if (c.isPlayer && this.session === 'race' && c.pitCool <= 0 && this.flag !== 'RED' &&
-          c.idx >= t.pitEnterIdx - 2 && c.idx <= t.pitIdx && c.off > t.width / 2 - 9) {
+          this.inPitEntryZone(t, c.idx) && c.off > t.laneOff - 4.5) {
         this.enterPit(c);
       }
     }
@@ -441,6 +441,17 @@ class Game {
     }
   }
 
+  // 环形索引区间判断（含端点）
+  inIdxRange(t, idx, a, b) {
+    const M = t.M;
+    const ai = ((a % M) + M) % M, bi = ((b % M) + M) % M;
+    return ai <= bi ? (idx >= ai && idx <= bi) : (idx >= ai || idx <= bi);
+  }
+
+  // 维修区入口缺口 / 出口并线区（与护墙缺口、车辆可通过范围保持一致）
+  inPitEntryZone(t, idx) { return this.inIdxRange(t, idx, t.pitEnterIdx - 2, t.pitEnterIdx + 8); }
+  inPitExitZone(t, idx) { return this.inIdxRange(t, idx, t.pitIdx - 1, t.pitExitIdx + 6); }
+
   enterPit(c) {
     const t = this.track;
     const lane = t.pitLane;
@@ -459,7 +470,7 @@ class Game {
     c.pitT = 0;
     c.speed = 0;
     c.overtakeOn = false; c.otAllowed = false; c.otZone = -1;
-    if (c.isPlayer) this.msg('进站！驶入维修区…', '#ffd23f', 2);
+    if (c.isPlayer) this.msg('已手动驶入维修区通道…', '#ffd23f', 2);
   }
 
   // 沿折线路径匀速行驶，返回是否已到达终点
@@ -499,10 +510,63 @@ class Game {
       if (c.pitT <= 0) {
         c.pitPhase = 'out';
         c.pitSeg = 0;
+        if (c.isPlayer) {
+          const t = this.track;
+          const lane = t.pitLane, boxPos = t.pitIdx - t.pitEnterIdx;
+          const a = lane[Math.min(boxPos, lane.length - 2)], b = lane[Math.min(boxPos + 1, lane.length - 1)];
+          c.x = t.pitBox.x; c.y = t.pitBox.y;
+          c.hd = Math.atan2(b.y - a.y, b.x - a.x);
+          c.idx = t.pitIdx; c.prevIdx = t.pitIdx; c.off = t.laneOff;
+          c.speed = 0;
+          this.msg('维修完成！请手动打方向驶回赛道', '#2dd4bf', 3);
+        }
       }
     } else if (c.pitPhase === 'out') {
-      if (this.followPath(c, c.pitOut, dt, CFG.PIT_SPEED)) this.exitPit(c);
+      if (c.isPlayer) this.updatePlayerPitExit(c, dt);
+      else if (this.followPath(c, c.pitOut, dt, CFG.PIT_SPEED)) this.exitPit(c);
     }
+  }
+
+  // 玩家出站：手动驾驶（油门/刹车/方向）沿维修区通道驶出，到出口并线区后需手动打方向回赛道
+  updatePlayerPitExit(c, dt) {
+    const t = this.track, hw = t.width / 2;
+    this.playerInput(c, dt);
+    if (c.speed > CFG.PIT_SPEED) c.speed = CFG.PIT_SPEED;
+    this.moveCar(c, dt);
+    const idx = nearestIdx(t, c.x, c.y, c.idx);
+    c.prevIdx = c.idx; c.idx = idx;
+    const p = t.pts[idx];
+    let off = (c.x - p.x) * t.nx[idx] + (c.y - p.y) * t.ny[idx];
+    // 通道外侧边界
+    const offMax = t.laneOff + 4.0;
+    if (off > offMax) {
+      c.x -= t.nx[idx] * (off - offMax); c.y -= t.ny[idx] * (off - offMax); off = offMax;
+    }
+    if (!this.inPitExitZone(t, idx)) {
+      // 并线区之前：靠赛道一侧有维修区护墙
+      const wallLim = hw + 3 + CFG.CAR_R;
+      if (off < wallLim) {
+        c.x += t.nx[idx] * (wallLim - off); c.y += t.ny[idx] * (wallLim - off); off = wallLim;
+      }
+    } else if (off <= hw - CFG.CAR_R) {
+      // 手动打方向越过赛道内侧边缘，回到赛道
+      c.off = off;
+      this.finishPlayerPitExit(c);
+      return;
+    }
+    c.off = off;
+  }
+
+  finishPlayerPitExit(c) {
+    c.state = 'race';
+    c.pitPhase = null; c.pitT = 0; c.pitSeg = 0;
+    c.pitIn = null; c.pitOut = null;
+    c.cond = Math.min(100, c.cond + 40);   // 进站后性能提升
+    c.boostT = CFG.PIT_BOOST;
+    c.pitCool = 25;
+    c.wallHot = false; c.wallCd = 0.4; c.hitCd = 0.2;
+    c.prevIdx = c.idx;
+    this.msg('已驶回赛道！性能提升，新胎增益中', '#4ade80', 2.5);
   }
 
   exitPit(c) {
@@ -536,6 +600,11 @@ class Game {
     c.off = off;
     const lim = t.width / 2 - CFG.CAR_R;
     if (Math.abs(off) > lim) {
+      // 维修区入口缺口：允许玩家手动打方向穿过，不按撞墙处理
+      if (c.isPlayer && this.session === 'race' && c.pitCool <= 0 && off > 0 && this.inPitEntryZone(t, idx)) {
+        c.wallHot = false;
+        return;
+      }
       const excess = (Math.abs(off) - lim) * Math.sign(off);
       c.x -= t.nx[idx] * excess;
       c.y -= t.ny[idx] * excess;
@@ -864,8 +933,12 @@ class Game {
     this.trackGrp.add(this.ribbon(t, hw, hw + 1.8, 0.05, null, (i) => (Math.floor(i / 6) % 2 ? 0xe10600 : 0xffffff)));
     this.trackGrp.add(this.ribbon(t, -hw - 1.8, -hw, 0.05, null, (i) => (Math.floor(i / 6) % 2 ? 0xffffff : 0xe10600)));
 
-    // 护栏墙
-    this.trackGrp.add(this.wall(t, hw + 3, 1.3));
+    // 护栏墙（内侧维修区入口/出口留缺口，供赛车手动进出）
+    const pitWallGaps = [
+      [t.pitEnterIdx - 2, t.pitEnterIdx + 8],
+      [t.pitIdx - 1, t.pitExitIdx + 6],
+    ];
+    this.trackGrp.add(this.wall(t, hw + 3, 1.3, pitWallGaps));
     this.trackGrp.add(this.wall(t, -(hw + 3), 1.3));
 
     // 起点线 + 龙门架
@@ -900,8 +973,15 @@ class Game {
       this.trackGrp.add(roof);
     }
 
-    // 维修区通道（沿 pitLane 折线）+ 车库 + 进站班组
+    // 维修区通道（沿 pitLane 折线）+ 进出站连接坡道 + 车库 + 进站班组
     this.trackGrp.add(this.polyRibbon(t.pitLane, 9, 0.07, 0x5a616c));
+    {
+      const pe = t.pitEnterIdx, px = t.pitExitIdx;
+      const inEdge = { x: t.pts[pe].x + t.nx[pe] * (hw - 0.5), y: t.pts[pe].y + t.ny[pe] * (hw - 0.5) };
+      const outEdge = { x: t.pts[px].x + t.nx[px] * (hw - 0.5), y: t.pts[px].y + t.ny[px] * (hw - 0.5) };
+      this.trackGrp.add(this.polyRibbon([inEdge, t.pitLane[0]], 8.5, 0.068, 0x5a616c));
+      this.trackGrp.add(this.polyRibbon([t.pitLane[t.pitLane.length - 1], outEdge], 8.5, 0.068, 0x5a616c));
+    }
     const gn = { x: t.nx[t.pitIdx], y: t.ny[t.pitIdx] };
     // 入口内侧虚线标记（提示玩家从虚线处驶入）
     const dashMat = lam(0xffffff);
@@ -1008,13 +1088,18 @@ class Game {
     return new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide }));
   }
 
-  wall(t, off, h) {
+  wall(t, off, h, gaps) {
     const M = t.M, pos = [], idx = [];
-    for (let i = 0; i <= M; i++) {
-      const j = i % M, p = t.pts[j], nx = t.nx[j], ny = t.ny[j];
-      const x = p.x + nx * off, y = p.y + ny * off;
-      pos.push(x, 0, y, x, h, y);
-      if (i < M) { const a = i * 2; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
+    const inGap = (i) => !!gaps && gaps.some(([a, b]) => this.inIdxRange(t, i, a, b));
+    for (let i = 0; i < M; i++) {
+      if (off > 0 && inGap(i)) continue; // 内侧护墙留出维修区缺口
+      const j = i, k = (i + 1) % M;
+      const p = t.pts[j], q = t.pts[k];
+      const px = p.x + t.nx[j] * off, py = p.y + t.ny[j] * off;
+      const qx = q.x + t.nx[k] * off, qy = q.y + t.ny[k] * off;
+      const a = pos.length / 3;
+      pos.push(px, 0, py, px, h, py, qx, 0, qy, qx, h, qy);
+      idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -1301,11 +1386,35 @@ class Game {
 
     // 进站状态
     if (p.state === 'pit') {
+      ctx.textAlign = 'center';
       ctx.fillStyle = '#2dd4bf'; ctx.font = 'bold 30px sans-serif';
       const txt = p.pitPhase === 'in' ? '驶入维修区…'
         : p.pitPhase === 'stop' ? `维修中 ${Math.max(0, p.pitT).toFixed(1)}s`
-        : '驶出维修区…';
+        : '驶出维修区（手动打方向）';
       ctx.fillText(txt, W / 2, H / 3 + 60);
+    }
+
+    // 维修区入口提示：进站不强制，由玩家手动打方向驶入
+    if (this.session === 'race' && p.state === 'race' && !p.finished && this.flag !== 'RED' &&
+        p.pitCool <= 0 && this.inIdxRange(t, p.idx, t.pitEnterIdx - 28, t.pitEnterIdx + 8)) {
+      const f = { x: Math.cos(p.hd), y: Math.sin(p.hd) };
+      const cross = f.x * t.ny[p.idx] - f.y * t.nx[p.idx];
+      const arrow = cross >= 0 ? '→' : '←';
+      const active = this.inPitEntryZone(t, p.idx);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = active ? '#2dd4bf' : '#ffd23f';
+      ctx.font = active ? 'bold 17px sans-serif' : '14px sans-serif';
+      ctx.fillText(`维修区入口：按 ${arrow} 向内侧打方向可手动进站（不强制，直行即跳过）`, W / 2, H - 64);
+    }
+
+    // 维修区出站提示：需玩家手动打方向驶回赛道
+    if (this.session === 'race' && p.state === 'pit' && p.pitPhase === 'out') {
+      const f = { x: Math.cos(p.hd), y: Math.sin(p.hd) };
+      const cross = f.x * (-t.ny[p.idx]) - f.y * (-t.nx[p.idx]);
+      const arrow = cross >= 0 ? '→' : '←';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#2dd4bf'; ctx.font = 'bold 17px sans-serif';
+      ctx.fillText(`出站：按 ${arrow} 向赛道方向打方向驶回赛道（油门前进，维修区限速）`, W / 2, H - 64);
     }
 
     // 消息
