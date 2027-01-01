@@ -45,7 +45,7 @@ function disposeObject(obj) {
 /* ================= 车手名单 ================= */
 // d: [车手名, 实力]，玩家在绯红车队 2 号车，正常实力基准为 1.0
 const TEAMS = [
-  { n: '绯红车队', c: '#e10600', d: [['维斯康', 1.04], ['你', 1.0]] },
+  { n: '绯红车队', c: '#e10600', d: [['维斯康', 1.5], ['你', 1.0]] },
   { n: '银隼车队', c: '#c8d3dd', d: [['阿玛尔', 1.01], ['勒格罗', 0.945]] },
   { n: '深蓝车队', c: '#2560c8', d: [['岩本', 0.98], ['杜邦', 0.93]] },
   { n: '柠檬车队', c: '#e8c816', d: [['埃里克松', 0.955], ['莫雷诺', 0.915]] },
@@ -372,8 +372,11 @@ class Game {
     if (keys['ArrowRight']) steer += 1;
     const mS = this.maxSpeed(c);
     const acc = CFG.ACCEL * (c.overtakeOn ? CFG.OVERTAKE_ACCEL : 1);
-    if (throttle) c.speed = Math.min(mS, c.speed + acc * dt);
-    else if (brake) c.speed = Math.max(0, c.speed - CFG.BRAKE * dt);
+    // 被撞后可能短暂超过自身极速：此时不再强制钳制，仅自然减速
+    if (throttle) {
+      if (c.speed < mS) c.speed = Math.min(mS, c.speed + acc * dt);
+      else c.speed = Math.max(mS, c.speed - CFG.DRAG * dt);
+    } else if (brake) c.speed = Math.max(0, c.speed - CFG.BRAKE * dt);
     else c.speed = Math.max(0, c.speed - CFG.DRAG * dt);
     c.hd += steer * CFG.TURN * dt * clamp(c.speed / 16, 0, 1);
     c.steerVis += (steer - c.steerVis) * Math.min(1, dt * 8);
@@ -386,8 +389,9 @@ class Game {
     const look = clamp(Math.round((28 + c.speed * 1.6) / t.spacing), 3, 70);
     let kmax = 0;
     for (let k = 1; k <= look; k++) kmax = Math.max(kmax, t.curv[(c.idx + k) % t.M]);
-    const vCorner = Math.sqrt(CFG.LAT / Math.max(kmax, 0.0008)) * (0.82 + 0.14 * c.skill);
-    let vT = Math.min(mS * (0.90 + 0.10 * c.skill), vCorner * (0.9 + 0.12 * c.skill));
+    // 弯道限速不能超过轮胎抓地极限：高实力车手通过更接近极限的走线获益，而不是无限提高过弯速度
+    const vCorner = Math.sqrt(CFG.LAT / Math.max(kmax, 0.0008)) * Math.min(0.99, 0.82 + 0.14 * c.skill);
+    let vT = Math.min(mS * (0.90 + 0.10 * c.skill), vCorner * Math.min(1.02, 0.9 + 0.12 * c.skill));
     // 前方车辆：保持安全车距 + 果断绕行
     for (const o of this.cars) {
       if (o === c || o.state === 'pit') continue;
@@ -409,19 +413,22 @@ class Game {
       }
     }
     if (Math.abs(c.aiOffset) > 0.5) c.aiOffset *= (1 - dt * 1.5);
-    // 理想线：朝弯道内侧偏移，切弯心
-    const latLim = Math.max(0, t.width / 2 - 5.5);
+    // 理想线：朝弯道内侧偏移，切弯心（幅度随赛道宽度收缩，避免贴墙）
+    const latLim = Math.max(0, t.width / 2 - 6.5);
+    const lineLim = Math.max(0, t.width / 2 - 9);
     const kS = t.curvS[(c.idx + 3) % t.M];
-    const line = Math.sign(kS) * Math.min(latLim, Math.abs(kS) * 900 * (0.6 + 0.4 * c.skill));
-    // 跟随目标点
-    const la = clamp(Math.round((14 + c.speed * 0.9) / t.spacing), 2, 40);
+    const line = Math.sign(kS) * Math.min(lineLim, Math.abs(kS) * 600 * (0.6 + 0.4 * c.skill));
+    // 跟随目标点：纯追踪控制（前视距离随车速变化，转向指令按所需横摆角速度换算）
+    const laDist = 10 + c.speed * 0.55;
+    const la = clamp(Math.round(laDist / t.spacing), 2, 30);
     const ti = (c.idx + la) % t.M;
     const aim = clamp(line + c.aiOffset, -latLim, latLim);
     const tx = t.pts[ti].x + t.nx[ti] * aim, ty = t.pts[ti].y + t.ny[ti] * aim;
     let want = Math.atan2(ty - c.y, tx - c.x) - c.hd;
     while (want > Math.PI) want -= Math.PI * 2;
     while (want < -Math.PI) want += Math.PI * 2;
-    const steer = clamp(want * 2.4, -1, 1);
+    const yawMax = CFG.TURN * clamp(c.speed / 16, 0, 1);
+    const steer = yawMax > 1e-4 ? clamp((2 * c.speed * Math.sin(want)) / (laDist * yawMax), -1, 1) : 0;
     const acc = CFG.ACCEL * (c.overtakeOn ? CFG.OVERTAKE_ACCEL : 1);
     if (c.speed < vT) c.speed = Math.min(vT, c.speed + acc * dt);
     else c.speed = Math.max(vT, c.speed - CFG.BRAKE * 0.7 * dt);
@@ -533,24 +540,27 @@ class Game {
       c.x -= t.nx[idx] * excess;
       c.y -= t.ny[idx] * excess;
       const rel = Math.abs(Math.sin(c.hd - t.ang[idx]));
+      const normalV = c.speed * rel; // 撞墙法向速度：角度越正、速度越快越危险
+      const fresh = !c.wallHot;      // 是否为一次新的接触
       let dmg;
-      const impact = c.speed * (0.03 + rel * rel * 1.2);
-      if (!c.wallHot && c.wallCd <= 0 && impact > 10) {
-        dmg = impact;                                  // 剧烈撞击
-        c.wallCd = 0.8;
-        if (c.isPlayer) this.msg(`护墙碰撞 -${dmg.toFixed(0)} 性能`, '#f87171', 1);
-        c.wallHot = true;
-        c.speed *= 0.62;
+      if (fresh && c.wallCd <= 0 && normalV > 5) {
+        // 明显撞击：法向速度越高伤害越大，高速正面撞墙可直接报废
+        dmg = normalV * 2.0 + c.speed * 0.15 + 2;
+        c.wallCd = 0.45;
+        if (c.isPlayer) this.msg(`护墙碰撞 -${dmg.toFixed(0)} 性能`, '#f87171', 1.2);
+        c.speed *= clamp(1 - rel * 0.85, 0.2, 0.9);
       } else {
-        dmg = dt * (0.4 + 2.5 * rel);                  // 轻微刮擦
-        c.wallHot = true;
-        c.speed = Math.min(c.speed, this.maxSpeed(c) * 0.85);
+        // 贴墙刮擦持续损车；新的轻碰也有一次性损伤，反复蹭墙同样会报废
+        dmg = dt * (4 + (20 + c.speed * 0.18) * rel);
+        if (fresh) dmg += 2 + c.speed * 0.10 + normalV * 1.5;
+        c.speed = Math.min(c.speed, this.maxSpeed(c) * (0.72 + 0.18 * (1 - rel)));
       }
+      c.wallHot = true;
       this.damage(c, dmg);
       let da = t.ang[idx] - c.hd;
       while (da > Math.PI) da -= Math.PI * 2;
       while (da < -Math.PI) da += Math.PI * 2;
-      c.hd += da * clamp(dmg * 0.06, 0.15, 0.9);
+      c.hd += da * clamp(dmg * 0.05, 0.18, 0.9);
     } else if (Math.abs(off) < lim - 1.5) {
       c.wallHot = false;
     }
@@ -564,28 +574,56 @@ class Game {
         if (a.state === 'pit' || b.state === 'pit') continue;
         const dx = b.x - a.x, dy = b.y - a.y;
         const d = Math.hypot(dx, dy);
-        if (d < R && d > 0.001) {
-          const ux = dx / d, uy = dy / d;
-          const push = (R - d) / 2 + 0.1;
-          const movable = c => c.state === 'race' && !c.finished;
-          if (movable(a)) { a.x -= ux * push; a.y -= uy * push; }
-          if (movable(b)) { b.x += ux * push; b.y += uy * push; }
-          const va = (Math.cos(a.hd) * a.speed) * ux + (Math.sin(a.hd) * a.speed) * uy;
-          const vb = (Math.cos(b.hd) * b.speed) * ux + (Math.sin(b.hd) * b.speed) * uy;
-          const closing = va - vb;
-          if (closing > 12 && a.hitCd <= 0 && b.hitCd <= 0) {
-            const dmg = (closing - 10) * (0.25 + Math.random() * 0.10);
-            a.hitCd = 0.6; b.hitCd = 0.6;
+        if (d >= R || d <= 0.001) continue;
+
+        const ux = dx / d, uy = dy / d; // 由 a 指向 b 的碰撞法线
+        const push = (R - d) / 2 + 0.05;
+        const movable = c => c.state === 'race' && !c.finished;
+        if (movable(a)) { a.x -= ux * push; a.y -= uy * push; }
+        if (movable(b)) { b.x += ux * push; b.y += uy * push; }
+
+        const fax = Math.cos(a.hd), fay = Math.sin(a.hd);
+        const fbx = Math.cos(b.hd), fby = Math.sin(b.hd);
+        const van = fax * ux + fay * uy; // a 方向在法线上的投影
+        const vbn = fbx * ux + fby * uy; // b 方向在法线上的投影
+        const relN = a.speed * van - b.speed * vbn; // 沿法线的接近速度
+        if (relN <= 0) continue;
+
+        const canDamage = a.hitCd <= 0 && b.hitCd <= 0;
+        // 等质量冲量碰撞：正常有恢复系数；冷却期内按完全非弹性处理，可连续推车
+        const e = canDamage ? 0.3 : 0;
+        const imp = (1 + e) * relN / 2;
+        // 沿法线交换动量：不限制被撞车极速，低速车会被明显撞快/推走
+        a.speed = Math.max(0, a.speed - imp * van);
+        b.speed = Math.max(0, b.speed + imp * vbn);
+
+        if (canDamage) {
+          // 偏心碰撞：两车各自朝远离对方的方向偏转，可把对手顶偏/顶转
+          const yaw = Math.min(0.22, relN * 0.01);
+          const crossA = fax * uy - fay * ux;
+          const crossB = fbx * (-uy) - fby * (-ux);
+          a.hd -= crossA * yaw;
+          b.hd -= crossB * yaw;
+
+          if (relN > 5) {
+            // 碰撞伤害与实际撞击速度挂钩：高速追尾/对撞会造成严重车损乃至直接报废
+            const dmgBase = (relN - 5) * 0.7 + 1 + Math.max(0, relN - 30) * 1.6;
+            const dmgA = dmgBase * (0.8 + Math.random() * 0.1);
+            const dmgB = dmgBase * (0.95 + Math.random() * 0.1);
+            a.hitCd = b.hitCd = 0.5;
             if (a.isPlayer || b.isPlayer) {
               const other = a.isPlayer ? b : a;
-              this.msg(`与 ${other.name} 碰撞 -${dmg.toFixed(0)} 性能`, '#f87171', 1.2);
+              const dmgPl = a.isPlayer ? dmgA : dmgB;
+              this.msg(`与 ${other.name} 碰撞 -${dmgPl.toFixed(0)} 性能`, '#f87171', 1.2);
             }
-            this.damage(a, dmg * 0.85); this.damage(b, dmg * 1.15);
-            a.speed *= 0.84; b.speed = Math.min(this.maxSpeed(b), b.speed + closing * 0.12);
-            a.hd += (Math.random() - 0.5) * 0.10;
-            b.hd += (Math.random() - 0.5) * 0.10;
-          } else if (closing > 0) {
-            a.speed *= 0.985; b.speed = Math.min(this.maxSpeed(b), b.speed + 0.2);
+            this.damage(a, dmgA);
+            this.damage(b, dmgB);
+          } else if (relN > 2) {
+            // 轻度接触只掉少量性能
+            const dmg = (relN - 1) * 0.3;
+            a.hitCd = b.hitCd = 0.25;
+            this.damage(a, dmg);
+            this.damage(b, dmg);
           }
         }
       }
@@ -593,7 +631,7 @@ class Game {
   }
 
   damage(c, dmg) {
-    if (c.state !== 'race' || dmg <= 0) return;
+    if (c.state !== 'race' || c.finished || dmg <= 0) return;
     c.cond -= dmg;
     if (c.cond <= 0) this.retire(c, dmg >= 55);
   }
