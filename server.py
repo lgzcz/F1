@@ -4,6 +4,7 @@ import os
 import webbrowser
 
 PORT = 9118
+HOST = "0.0.0.0"  # 默认对局域网开放
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 
@@ -26,7 +27,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 def main():
     socketserver.TCPServer.allow_reuse_address = True
     os.chdir(WEB_DIR)
-    with socketserver.ThreadingTCPServer(("0.0.0.0", PORT), Handler) as httpd:
+    with socketserver.ThreadingTCPServer((HOST, PORT), Handler) as httpd:
         print("=" * 46)
         print("  F1 大奖赛 赛季模式 已启动!")
         print(f"  本机访问:   http://127.0.0.1:{PORT}")

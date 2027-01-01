@@ -72,25 +72,33 @@ function buildTrack(def) {
   for (let i = 1; i < M; i++) cum[i] = cum[i - 1] + spacing;
   const length = cum[M - 1] + Math.hypot(c[0].x - c[M - 1].x, c[0].y - c[M - 1].y);
 
-  // 5. 维修区：起点线前 10% 处入口，内侧箱位，起点线后出口
+  // 5. 维修区：起点线前 10% 附近布置入口/通道/出口，沿内侧平行通道行驶
+  const hw = def.width / 2;
+  const laneOff = hw + 13;
   const pitIdx = Math.round(M * 0.90);
-  const pitDepth = def.width * 0.5 + 30;
-  const pitBox = {
-    x: c[pitIdx].x + nx[pitIdx] * pitDepth,
-    y: c[pitIdx].y + ny[pitIdx] * pitDepth,
-    idx: pitIdx
+  const pitEnterIdx = (pitIdx + M - 14) % M;
+  const pitExitIdx = (pitIdx + 8) % M;
+  const pitLane = [];
+  for (let i = pitEnterIdx; i <= pitExitIdx; i++) {
+    pitLane.push({ x: c[i].x + nx[i] * laneOff, y: c[i].y + ny[i] * laneOff });
+  }
+  const boxPos = pitIdx - pitEnterIdx;
+  const pitBox = { x: pitLane[boxPos].x, y: pitLane[boxPos].y, idx: pitIdx };
+  const pitRejoin = {
+    x: c[pitExitIdx].x + nx[pitExitIdx] * hw * 0.4,
+    y: c[pitExitIdx].y + ny[pitExitIdx] * hw * 0.4,
   };
 
   // 6. 边界
   let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
   for (const p of c) { if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x; if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; }
 
-  const laps = Math.max(5, Math.min(14, Math.round(16000 / length)));
+  const laps = Math.max(5, Math.min(14, Math.round(24000 / length)));
 
   return {
     name: def.name, country: def.country, width: def.width,
     pts: c, nx, ny, ang, curv, curvS, cum, spacing, M, length, laps,
-    pitIdx, pitBox, pitExitIdx: 8, pitEnterIdx: (pitIdx + M - 14) % M,
+    pitIdx, pitBox, pitEnterIdx, pitExitIdx, pitLane, pitRejoin, laneOff,
     bounds: { minX, minY, maxX, maxY }
   };
 }

@@ -10,6 +10,7 @@ const CFG = {
   TURN: 2.05,
   LAT: 42,           // 横向抓地 G(单位)
   PIT_TIME: 3,
+  PIT_SPEED: 28,     // 维修区通道限速
   PIT_BOOST: 12,     // 进站后提速 buff 秒数
   SC_TIME: 8,
   VSC_TIME: 3,
@@ -23,8 +24,20 @@ window.addEventListener('keydown', e => {
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) { keys[e.key] = true; e.preventDefault(); }
 });
 window.addEventListener('keyup', e => { keys[e.key] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+function disposeObject(obj) {
+  if (!obj) return;
+  obj.traverse(o => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) {
+      if (Array.isArray(o.material)) o.material.forEach(m => m.dispose());
+      else o.material.dispose();
+    }
+  });
+}
 
 /* ================= 车手名单 ================= */
 const AI_NAMES = ["维斯康","阿玛尔","勒格罗","岩本","杜邦","埃里克松","莫雷诺","川岛","鲍威尔","施泰因","奥利维拉","田中","费尔南","伯格","罗西","小林","范德伯格","谭恩","阿卜杜拉"];
@@ -99,6 +112,12 @@ class Game {
   }
 
   buildRoster() {
+    // 清理上一赛季残留的车辆模型，避免出现幽灵车
+    if (this.scene) {
+      for (const c of this.cars) {
+        if (c.mesh) { this.scene.remove(c.mesh); disposeObject(c.mesh); }
+      }
+    }
     this.cars = [];
     let aiIdx = 0;
     for (const tm of TEAMS) {
@@ -141,9 +160,14 @@ class Game {
   }
 
   countCorners(t) {
+    const M = t.M, TH = 0.008;
+    let start = -1;
+    for (let i = 0; i < M; i++) if (t.curv[i] <= TH) { start = i; break; }
+    if (start < 0) return 1; // 全圈都是弯道
     let n = 0, busy = false;
-    for (let i = 0; i < t.M; i++) {
-      if (t.curv[i] > 0.012) { if (!busy) { n++; busy = true; } } else busy = false;
+    for (let k = 1; k <= M; k++) {
+      const i = (start + k) % M;
+      if (t.curv[i] > TH) { if (!busy) { n++; busy = true; } } else busy = false;
     }
     return n;
   }
@@ -187,6 +211,7 @@ class Game {
   /* ---------- 排位赛 ---------- */
   startQuali() {
     showScreen(null);
+    this.msgs = [];
     const t = this.track;
     for (const c of this.cars) this.resetCar(c);
     // 随机出场间隔(模拟错开发车)
@@ -225,6 +250,7 @@ class Game {
   /* ---------- 正赛 ---------- */
   startRace() {
     showScreen(null);
+    this.msgs = [];
     const t = this.track;
     for (const c of this.cars) this.resetCar(c);
     this.grid.forEach((id, i) => this.placeOnGrid(this.cars.find(c => c.id === id), i));
@@ -246,6 +272,8 @@ class Game {
     c.cond = 100; c.boostT = 0; c.state = 'race'; c.pitT = 0; c.pitCool = 0;
     c.speed = 0; c.lap = 0; c.lapStartT = 0; c.bestLap = 0; c.qualiTime = 0;
     c.finished = false; c.finishOrder = -1; c.hitCd = 0; c.wallCd = 0; c.wallHot = false; c.aiOffset = 0;
+    c.pitPhase = null; c.pitSeg = 0; c.pitIn = null; c.pitOut = null;
+    c.s = 0; c.pos = 1; c.gapAhead = 0; c.gapBehind = 0; c.steerVis = 0; c.aiLean = 0;
   }
 
   placeOnGrid(c, row) {
@@ -287,14 +315,17 @@ class Game {
     for (const c of this.cars) {
       c.hitCd = Math.max(0, c.hitCd - dt); c.wallCd = Math.max(0, c.wallCd - dt);
       if (c.state === 'pit') {
-        c.pitT -= dt;
-        c.speed = 0;
-        if (c.pitT <= 0) this.exitPit(c);
+        this.updatePit(c, dt);
         continue;
       }
       if (c.state === 'retired' || frozen || c.finished) {
-        c.speed = Math.max(0, c.speed - 30 * dt);
-        this.moveCar(c, dt);
+        if (c.state === 'retired') {
+          c.speed = 0;
+        } else {
+          c.speed = Math.max(0, c.speed - 30 * dt);
+          this.moveCar(c, dt);
+          this.trackConstraint(c, dt);
+        }
         continue;
       }
       c.boostT = Math.max(0, c.boostT - dt);
@@ -314,9 +345,9 @@ class Game {
       if (this.flag === 'VSC') c.speed = Math.min(c.speed, mS * 0.72);
       this.moveCar(c, dt);
       this.trackConstraint(c, dt);
-      // 玩家进站触发
-      if (c.isPlayer && this.session === 'race' && c.pitCool <= 0 &&
-          Math.hypot(c.x - t.pitBox.x, c.y - t.pitBox.y) < 22 && this.flag !== 'RED') {
+      // 玩家进站触发：驶入内侧维修区虚线入口区域
+      if (c.isPlayer && this.session === 'race' && c.pitCool <= 0 && this.flag !== 'RED' &&
+          c.idx >= t.pitEnterIdx - 2 && c.idx <= t.pitIdx && c.off > t.width / 2 - 9) {
         this.enterPit(c);
       }
     }
@@ -396,24 +427,83 @@ class Game {
     c.aiLean = steer;
     // AI 进站
     if (this.session === 'race' && c.cond < 46 && c.pitCool <= 0 && this.flag !== 'RED') {
-      if (c.idx > t.M * 0.85) this.enterPit(c);
+      if (c.idx >= t.pitEnterIdx && c.idx <= t.pitIdx) this.enterPit(c);
     }
   }
 
   enterPit(c) {
-    c.state = 'pit'; c.pitT = CFG.PIT_TIME; c.speed = 0;
     const t = this.track;
-    c.x = t.pitBox.x; c.y = t.pitBox.y;
-    if (c.isPlayer) this.msg(`进站！维修 ${CFG.PIT_TIME} 秒`, '#ffd23f', 2);
+    const lane = t.pitLane;
+    const boxPos = t.pitIdx - t.pitEnterIdx;
+    const from = clamp(c.idx - t.pitEnterIdx, 0, boxPos - 1);
+    // 入场路径：当前位置 → 通道入口 → 沿通道到维修位
+    c.pitIn = [{ x: c.x, y: c.y }];
+    for (let i = from; i <= boxPos; i++) c.pitIn.push(lane[i]);
+    // 出场路径：维修位 → 沿通道到出口 → 并入赛道
+    c.pitOut = [];
+    for (let i = boxPos; i < lane.length; i++) c.pitOut.push(lane[i]);
+    c.pitOut.push(t.pitRejoin);
+    c.state = 'pit';
+    c.pitPhase = 'in';
+    c.pitSeg = 0;
+    c.pitT = 0;
+    c.speed = 0;
+    if (c.isPlayer) this.msg('进站！驶入维修区…', '#ffd23f', 2);
+  }
+
+  // 沿折线路径匀速行驶，返回是否已到达终点
+  followPath(c, pts, dt, speed) {
+    let remaining = speed * dt;
+    let guard = 0;
+    while (remaining > 0 && c.pitSeg < pts.length - 1 && guard++ < 32) {
+      const b = pts[c.pitSeg + 1];
+      let dx = b.x - c.x, dy = b.y - c.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 1e-6) c.hd = Math.atan2(dy, dx);
+      if (d <= remaining) {
+        c.x = b.x; c.y = b.y;
+        remaining -= d;
+        c.pitSeg++;
+      } else {
+        c.x += dx / d * remaining;
+        c.y += dy / d * remaining;
+        remaining = 0;
+      }
+    }
+    c.speed = speed;
+    return c.pitSeg >= pts.length - 1;
+  }
+
+  updatePit(c, dt) {
+    if (c.pitPhase === 'in') {
+      if (this.followPath(c, c.pitIn, dt, CFG.PIT_SPEED)) {
+        c.pitPhase = 'stop';
+        c.pitT = CFG.PIT_TIME;
+        c.speed = 0;
+        if (c.isPlayer) this.msg(`维修中 ${CFG.PIT_TIME} 秒`, '#2dd4bf', 2);
+      }
+    } else if (c.pitPhase === 'stop') {
+      c.speed = 0;
+      c.pitT -= dt;
+      if (c.pitT <= 0) {
+        c.pitPhase = 'out';
+        c.pitSeg = 0;
+      }
+    } else if (c.pitPhase === 'out') {
+      if (this.followPath(c, c.pitOut, dt, CFG.PIT_SPEED)) this.exitPit(c);
+    }
   }
 
   exitPit(c) {
     const t = this.track;
     const idx = t.pitExitIdx;
-    c.x = t.pts[idx].x; c.y = t.pts[idx].y;
+    c.x = t.pitRejoin.x; c.y = t.pitRejoin.y;
     c.hd = t.ang[idx];
-    c.idx = idx; c.prevIdx = idx; c.off = 0;
+    c.idx = idx; c.prevIdx = idx;
+    c.off = (c.x - t.pts[idx].x) * t.nx[idx] + (c.y - t.pts[idx].y) * t.ny[idx];
     c.state = 'race';
+    c.pitPhase = null; c.pitT = 0; c.pitSeg = 0;
+    c.pitIn = null; c.pitOut = null;
     c.cond = Math.min(100, c.cond + 40);   // 进站后性能提升
     c.boostT = CFG.PIT_BOOST;
     c.pitCool = 25;
@@ -580,13 +670,13 @@ class Game {
           if (lapT > 30) c.qualiTime = lapT;
           this.finishQuali(); return;
         }
-        if (this.session === 'race' && c.lap >= this.totalLaps) {
+        if (this.session === 'race' && c.lap > this.totalLaps) {
           c.finished = true;
           c.finishOrder = this.finishOrder.length;
           this.finishOrder.push(c.id);
           if (c.isPlayer) this.msg('🏁 你完成了比赛！', '#4ade80', 3);
         }
-      } else if (c.prevIdx < t.M * 0.3 && c.idx > t.M * 0.7 && c.state === 'race') {
+      } else if (c.prevIdx < t.M * 0.3 && c.idx > t.M * 0.7 && c.state === 'race' && !c.finished) {
         c.lap--;
       }
       c.s = (c.lap - 1) * t.length + t.cum[c.idx];
@@ -611,8 +701,8 @@ class Game {
     if (this.session !== 'race') return;
     const p = this.player;
     if (this.endTimer < 0) {
+      // 以玩家完赛/退赛为结束条件，不再因 AI 先完赛而强制结束
       if (p.finished || p.state === 'retired') this.endTimer = 3;
-      else if (this.finishOrder.length >= 1) this.endTimer = 8;
     }
     if (this.endTimer >= 0) {
       this.endTimer -= dt;
@@ -695,8 +785,7 @@ class Game {
     if (!this.renderer) return;
     while (this.trackGrp.children.length) {
       const o = this.trackGrp.children.pop();
-      if (o.geometry) o.geometry.dispose();
-      if (o.material) o.material.dispose();
+      disposeObject(o);
     }
     const M = t.M, hw = t.width / 2;
     const lam = (c) => new THREE.MeshLambertMaterial({ color: c });
@@ -753,25 +842,50 @@ class Game {
       this.trackGrp.add(roof);
     }
 
-    // 维修区通道 + 建筑
-    const pitPts = [t.pts[t.pitIdx], t.pitBox, t.pts[t.pitExitIdx]];
-    const pitGeo = new THREE.BufferGeometry();
-    const pp = [];
-    for (let i = 0; i < 2; i++) {
-      const a = pitPts[i], b = pitPts[i + 1];
-      let dx = b.x - a.x, dy = b.y - a.y; const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
-      const px = -dy * 5, py = dx * 5;
-      pp.push(a.x + px, 0.07, a.y + py, a.x - px, 0.07, a.y - py, b.x + px, 0.07, b.y + py, b.x - px, 0.07, b.y - py);
-    }
-    pitGeo.setAttribute('position', new THREE.Float32BufferAttribute(pp, 3));
-    pitGeo.setIndex([0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
-    pitGeo.computeVertexNormals();
-    this.trackGrp.add(new THREE.Mesh(pitGeo, lam(0x5a616c)));
-    const garage = new THREE.Mesh(new THREE.BoxGeometry(26, 6, 10), lam(0x2b3140));
+    // 维修区通道（沿 pitLane 折线）+ 车库 + 进站班组
+    this.trackGrp.add(this.polyRibbon(t.pitLane, 9, 0.07, 0x5a616c));
     const gn = { x: t.nx[t.pitIdx], y: t.ny[t.pitIdx] };
-    garage.position.set(t.pitBox.x + gn.x * 14, 3, t.pitBox.y + gn.y * 14);
+    // 入口内侧虚线标记（提示玩家从虚线处驶入）
+    const dashMat = lam(0xffffff);
+    for (let i = t.pitEnterIdx - 6; i <= t.pitEnterIdx + 6; i++) {
+      if ((i & 1) !== 0) continue;
+      const j = (i + M) % M;
+      const dash = new THREE.Mesh(new THREE.BoxGeometry(t.spacing * 1.5, 0.06, 0.55), dashMat);
+      dash.position.set(t.pts[j].x + t.nx[j] * (hw - 1.3), 0.11, t.pts[j].y + t.ny[j] * (hw - 1.3));
+      dash.rotation.y = -t.ang[j];
+      this.trackGrp.add(dash);
+    }
+    // 维修位白线框
+    const boxLine = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 5.2), new THREE.MeshBasicMaterial({ color: 0xe8e8e8 }));
+    boxLine.rotation.x = -Math.PI / 2;
+    boxLine.rotation.z = -t.ang[t.pitIdx];
+    boxLine.position.set(t.pitBox.x, 0.1, t.pitBox.y);
+    this.trackGrp.add(boxLine);
+    const garage = new THREE.Mesh(new THREE.BoxGeometry(26, 6, 10), lam(0x2b3140));
+    garage.position.set(t.pitBox.x + gn.x * 10, 3, t.pitBox.y + gn.y * 10);
     garage.rotation.y = -t.ang[t.pitIdx];
     this.trackGrp.add(garage);
+    const garageRoof = new THREE.Mesh(new THREE.BoxGeometry(27, 0.6, 11), lam(0xe10600));
+    garageRoof.position.set(garage.position.x, 6.3, garage.position.z);
+    garageRoof.rotation.y = garage.rotation.y;
+    this.trackGrp.add(garageRoof);
+    // 进站班组（6 人：前后千斤顶 + 四轮换胎枪），仅进站停车时出现
+    const crew = new THREE.Group();
+    const members = [];
+    const crewCols = [0xe10600, 0xe10600, 0xf5f5f5, 0xf5f5f5, 0xe10600, 0xe10600];
+    for (let k = 0; k < 6; k++) {
+      const g = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.3, 0.55), lam(crewCols[k]));
+      body.position.y = 0.65;
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.3, 8, 6), lam(0xf2c9a0));
+      head.position.y = 1.55;
+      g.add(body, head);
+      crew.add(g);
+      members.push(g);
+    }
+    crew.visible = false;
+    this.trackGrp.add(crew);
+    this.pitCrew = { group: crew, members };
 
     // 树木
     const treeN = 260;
@@ -813,6 +927,27 @@ class Game {
     g.setIndex(idx);
     g.computeVertexNormals();
     return new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: colorFn ? 0xffffff : color, vertexColors: !!colorFn }));
+  }
+
+  // 沿任意折线生成的水平带状网格（用于维修区通道）
+  polyRibbon(pts, width, y, color) {
+    const pos = [], idx = [], hw = width / 2;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+      let tx = b.x - a.x, ty = b.y - a.y;
+      const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+      const px = -ty * hw, py = tx * hw;
+      pos.push(pts[i].x - px, y, pts[i].y - py, pts[i].x + px, y, pts[i].y + py);
+      if (i < pts.length - 1) {
+        const k = i * 2;
+        idx.push(k, k + 1, k + 2, k + 2, k + 1, k + 3);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    return new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide }));
   }
 
   wall(t, off, h) {
@@ -888,18 +1023,59 @@ class Game {
     }
   }
 
+  // 进站班组动画：停车期间从维修区冲出围车换胎
+  updateCrew(dt) {
+    const pc = this.pitCrew;
+    if (!pc) return;
+    const car = this.cars.find(c => c.state === 'pit' && c.isPlayer) ||
+                this.cars.find(c => c.state === 'pit');
+    if (!car || car.pitPhase !== 'stop') { pc.group.visible = false; return; }
+    pc.group.visible = true;
+    const t = this.track;
+    const elapsed = CFG.PIT_TIME - car.pitT;
+    const run = clamp(elapsed / 0.35, 0, 1);
+    const ease = run * run * (3 - 2 * run);
+    const fx = Math.cos(car.hd), fz = Math.sin(car.hd);
+    const lx = -fz, lz = fx;
+    const nx = t.nx[t.pitIdx], ny = t.ny[t.pitIdx];
+    // 目标位置（相对赛车）：前/后千斤顶 + 四轮换胎
+    const targets = [
+      [6.0, 0], [-6.2, 0], [4.2, 2.8], [4.2, -2.8], [-3.8, 2.8], [-3.8, -2.8]
+    ];
+    for (let k = 0; k < pc.members.length; k++) {
+      const m = pc.members[k];
+      const f = targets[k][0], l = targets[k][1];
+      const tx = car.x + fx * f + lx * l;
+      const tz = car.y + fz * f + lz * l;
+      // 待命位置：维修通道外侧、车库门前
+      const hx = t.pitBox.x + nx * 6.0 + fx * (f * 0.85);
+      const hz = t.pitBox.y + ny * 6.0 + fz * (f * 0.85);
+      const x = hx + (tx - hx) * ease;
+      const z = hz + (tz - hz) * ease;
+      const bob = Math.abs(Math.sin(elapsed * 12 + k * 1.7)) * 0.16 * ease;
+      m.position.set(x, bob, z);
+      m.rotation.y = -Math.atan2(car.y - z, car.x - x);
+      m.scale.y = 1 - 0.2 * ease * Math.abs(Math.sin(elapsed * 15 + k));
+    }
+  }
+
   update3D(dt) {
     if (!this.renderer || !this.track) return;
     const weekend = this.state === 'weekend';
     for (const c of this.cars) {
       if (!c.mesh) continue;
-      c.mesh.visible = !weekend && !(this.camMode === 'cockpit' && c.isPlayer);
-      c.mesh.position.set(c.x, 0, c.y);
+      const pitting = c.state === 'pit';
+      c.mesh.visible = !weekend && !(this.camMode === 'cockpit' && c.isPlayer && !pitting);
+      // 进站维修期间车身抬起并轻微抖动
+      const lift = (pitting && c.pitPhase === 'stop') ? 0.2 + Math.sin((CFG.PIT_TIME - c.pitT) * 14) * 0.05 : 0;
+      c.mesh.position.set(c.x, lift, c.y);
       c.mesh.rotation.set(0, -c.hd, c.state === 'retired' ? 0.1 : 0);
-      const spin = c.speed * dt / 1.05;
+      let spin = c.speed * dt / 1.05;
+      if (pitting && c.pitPhase === 'stop') spin = dt * 22; // 换胎/轮枪动画
       for (const w of c.mesh.userData.wheels) w.rotation.z -= spin;
     }
     if (weekend) {
+      if (this.pitCrew) this.pitCrew.group.visible = false;
       this.orbitA += dt * 0.25;
       const t = this.track;
       const R = Math.max(t.bounds.maxX - t.bounds.minX, t.bounds.maxY - t.bounds.minY) * 0.62;
@@ -909,11 +1085,13 @@ class Game {
       this.camera.fov = 60; this.camera.updateProjectionMatrix();
       return;
     }
+    this.updateCrew(dt);
     const p = this.player;
     const focus = (p.state === 'retired' && this.session === 'race' && this.ranking) ? this.ranking[0] : p;
     const fx = Math.cos(focus.hd), fy = Math.sin(focus.hd);
     let px, py, pz, lx, ly, lz, fovT;
-    if (this.camMode === 'cockpit') {
+    const cockpit = this.camMode === 'cockpit' && p.state !== 'pit';
+    if (cockpit) {
       px = focus.x + fx * 1.0; py = 2.75; pz = focus.y + fy * 1.0;
       lx = focus.x + fx * 90; ly = 2.3; lz = focus.y + fy * 90;
       fovT = 70 + focus.speed * 0.28;
@@ -952,7 +1130,6 @@ class Game {
     this.renderer.render(this.scene, this.mirrorCam);
     this.renderer.setScissorTest(false);
     this.renderer.setViewport(0, 0, W, H);
-    this.renderer.setSize ? null : null;
   }
 
   render(dt) {
@@ -961,7 +1138,7 @@ class Game {
     if (hud) hud.clearRect(0, 0, W, H);
     if (!this.track) return;
     if (hud && (this.state === 'quali_running' || this.state === 'race_running' || this.state === 'over')) {
-      if (this.camMode === 'cockpit' && this.state !== 'over') this.drawCockpitFrame(hud, W, H, this.player);
+      if (this.camMode === 'cockpit' && this.state !== 'over' && this.player.state !== 'pit') this.drawCockpitFrame(hud, W, H, this.player);
       this.drawHUD(hud, W, H);
       this.drawMinimap(hud, W, H, this.track);
     }
@@ -1012,7 +1189,7 @@ class Game {
     ctx.font = '16px sans-serif'; ctx.fillStyle = '#9aa5b5';
     ctx.fillText(`/ ${this.ranking ? this.ranking.length : 20}`, 70, 40);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 20px Consolas,monospace';
-    const lapNo = this.session === 'quali' ? 'Q' : clamp(p.lap + 1, 1, this.totalLaps);
+    const lapNo = this.session === 'quali' ? 'Q' : clamp(p.lap, 1, this.totalLaps);
     const lapTot = this.session === 'quali' ? '' : '/' + this.totalLaps;
     ctx.fillText(`LAP ${lapNo}${lapTot}`, 120, 26);
     ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 26px Consolas,monospace';
@@ -1047,10 +1224,13 @@ class Game {
       ctx.fillText('● '.repeat(Math.max(1, Math.ceil(this.phaseT))) + ' 准备…', W / 2, H / 3);
     }
 
-    // 进站倒计时
+    // 进站状态
     if (p.state === 'pit') {
       ctx.fillStyle = '#2dd4bf'; ctx.font = 'bold 30px sans-serif';
-      ctx.fillText(`维修中 ${p.pitT.toFixed(1)}s`, W / 2, H / 3 + 60);
+      const txt = p.pitPhase === 'in' ? '驶入维修区…'
+        : p.pitPhase === 'stop' ? `维修中 ${Math.max(0, p.pitT).toFixed(1)}s`
+        : '驶出维修区…';
+      ctx.fillText(txt, W / 2, H / 3 + 60);
     }
 
     // 消息
