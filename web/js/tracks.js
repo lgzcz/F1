@@ -66,6 +66,31 @@ function buildTrack(def) {
     curvS[i] = best * 0.9 + rawK[i] * 0.1;
     curv[i] = Math.max(0.0008, Math.abs(curvS[i]));
   }
+  // 超车模式区域：直道段（|曲率| 小且连续长度 >= 14 个采样点），供检测/激活使用
+  const overtakeZones = [];
+  const otZoneOf = new Array(M).fill(-1);
+  {
+    const TH = 0.007, MIN_LEN = 14;
+    let base = 0;
+    for (let i = 0; i < M; i++) if (Math.abs(curvS[i]) >= TH) { base = i; break; }
+    let zs = -1, zlen = 0;
+    for (let k = 1; k <= M; k++) {
+      const i = (base + k) % M;
+      const straight = k < M && Math.abs(curvS[i]) < TH;
+      if (straight) {
+        if (zs < 0) zs = i;
+        zlen++;
+      } else if (zs >= 0) {
+        if (zlen >= MIN_LEN) {
+          const id = overtakeZones.length;
+          overtakeZones.push({ start: zs, len: zlen });
+          for (let q = 0; q < zlen; q++) otZoneOf[(zs + q) % M] = id;
+        }
+        zs = -1; zlen = 0;
+      }
+    }
+  }
+
   // 4. 累计里程
   const cum = new Array(M);
   cum[0] = 0;
@@ -99,6 +124,7 @@ function buildTrack(def) {
     name: def.name, country: def.country, width: def.width,
     pts: c, nx, ny, ang, curv, curvS, cum, spacing, M, length, laps,
     pitIdx, pitBox, pitEnterIdx, pitExitIdx, pitLane, pitRejoin, laneOff,
+    overtakeZones, otZoneOf,
     bounds: { minX, minY, maxX, maxY }
   };
 }

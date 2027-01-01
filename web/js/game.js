@@ -12,6 +12,9 @@ const CFG = {
   PIT_TIME: 3,
   PIT_SPEED: 28,     // 维修区通道限速
   PIT_BOOST: 12,     // 进站后提速 buff 秒数
+  OVERTAKE_MULT: 1.06,   // 超车模式极速倍率
+  OVERTAKE_ACCEL: 1.25,  // 超车模式加速倍率
+  OVERTAKE_GAP: 1.0,     // 与前车差距 ≤ 1.0s 才能开启超车模式
   SC_TIME: 8,
   VSC_TIME: 3,
   RED_TIME: 6,
@@ -21,7 +24,7 @@ const CFG = {
 
 const keys = {};
 window.addEventListener('keydown', e => {
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) { keys[e.key] = true; e.preventDefault(); }
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Shift'].includes(e.key)) { keys[e.key] = true; e.preventDefault(); }
 });
 window.addEventListener('keyup', e => { keys[e.key] = false; });
 window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
@@ -42,16 +45,17 @@ function disposeObject(obj) {
 /* ================= 车手名单 ================= */
 const AI_NAMES = ["维斯康","阿玛尔","勒格罗","岩本","杜邦","埃里克松","莫雷诺","川岛","鲍威尔","施泰因","奥利维拉","田中","费尔南","伯格","罗西","小林","范德伯格","谭恩","阿卜杜拉"];
 const TEAMS = [
-  { n: '绯红车队', c: '#e10600', s: [0.985, 0.885] },
-  { n: '银隼车队', c: '#c8d3dd', s: [0.975, 0.875] },
-  { n: '深蓝车队', c: '#2560c8', s: [0.960, 0.860] },
-  { n: '柠檬车队', c: '#e8c816', s: [0.945, 0.845] },
-  { n: '翡翠车队', c: '#27a56a', s: [0.930, 0.830] },
-  { n: '紫罗兰车队', c: '#8b5cf6', s: [0.915, 0.820] },
-  { n: '橙风车队', c: '#f2791e', s: [0.905, 0.810] },
-  { n: '青蓝车队', c: '#22b8cf', s: [0.895, 0.805] },
-  { n: '玫瑰车队', c: '#ec4d8f', s: [0.885, 0.795] },
-  { n: '铁灰车队', c: '#7a8288', s: [0.875, 0.790] },
+  // 玩家在绯红车队 2 号车，正常实力基准为 1.0；1 号车（维斯康）实力高于玩家
+  { n: '绯红车队', c: '#e10600', s: [1.04, 0.96] },
+  { n: '银隼车队', c: '#c8d3dd', s: [1.01, 0.945] },
+  { n: '深蓝车队', c: '#2560c8', s: [0.98, 0.93] },
+  { n: '柠檬车队', c: '#e8c816', s: [0.955, 0.915] },
+  { n: '翡翠车队', c: '#27a56a', s: [0.94, 0.90] },
+  { n: '紫罗兰车队', c: '#8b5cf6', s: [0.925, 0.885] },
+  { n: '橙风车队', c: '#f2791e', s: [0.91, 0.875] },
+  { n: '青蓝车队', c: '#22b8cf', s: [0.90, 0.86] },
+  { n: '玫瑰车队', c: '#ec4d8f', s: [0.885, 0.845] },
+  { n: '铁灰车队', c: '#7a8288', s: [0.87, 0.83] },
 ];
 
 /* ================= 工具 ================= */
@@ -132,7 +136,7 @@ class Game {
           aiLean: 0, steerVis: 0, mesh: null,
           state: 'race', pitT: 0, pitCool: 0, hitCd: 0, wallCd: 0, wallHot: false, aiOffset: 0,
           idx: 0, prevIdx: 0, off: 0, lap: 1, s: 0,
-          qualiTime: 0, lapStartT: 0, bestLap: 0,
+          lapStartT: 0, bestLap: 0,
           pos: 1, gapAhead: 0, gapBehind: 0,
           finished: false, finishOrder: -1,
         };
@@ -208,53 +212,22 @@ class Game {
     ctx.closePath();
   }
 
-  /* ---------- 排位赛 ---------- */
-  startQuali() {
-    showScreen(null);
-    this.msgs = [];
-    const t = this.track;
-    for (const c of this.cars) this.resetCar(c);
-    // 随机出场间隔(模拟错开发车)
-    const order = this.cars.slice().sort(() => Math.random() - 0.5);
-    order.forEach((c, i) => this.placeOnGrid(c, i));
-    this.session = 'quali';
-    this.phase = 'lights';
-    this.phaseT = 3;
-    this.clock = 0;
-    this.qualiAbort = 3;
-    this.flag = 'GREEN'; this.flagT = 0;
-    this.msg('排位赛：飞一圈定发车位！', '#ffd23f', 4);
-  }
-
-  finishQuali() {
-    const t = this.track;
-    // AI 圈速模拟（含随机因素 → 发车顺序带随机性）
-    for (const c of this.cars) {
-      if (!c.isPlayer) {
-        const pace = CFG.BASE_MAX * c.skill * (0.80 + 0.06 * c.skill);
-        c.qualiTime = t.length / pace * (1 + (Math.random() - 0.35) * 0.05);
-      }
-    }
-    const p = this.player;
-    if (p.state === 'retired' || p.qualiTime <= 0) p.qualiTime = 1e9;
-    const sorted = this.cars.slice().sort((a, b) => a.qualiTime - b.qualiTime);
-    this.grid = sorted.map(c => c.id);
-    const html = sorted.map((c, i) =>
-      `<div class="row${c.isPlayer ? ' me' : ''}"><span>P${i + 1} ${c.name} · ${c.team}</span><span>${c.qualiTime >= 1e9 ? '报废 DNQ' : c.qualiTime.toFixed(3) + 's'}</span></div>`
-    ).join('');
-    document.getElementById('q-grid').innerHTML = html;
-    this.state = 'qresult';
-    showScreen('scr-qresult');
-  }
-
   /* ---------- 正赛 ---------- */
   startRace() {
     showScreen(null);
     this.msgs = [];
     const t = this.track;
     for (const c of this.cars) this.resetCar(c);
+    // 取消排位赛：直接正赛，随机发车顺序（Fisher-Yates 洗牌）
+    const ids = this.cars.map(c => c.id);
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+    }
+    this.grid = ids;
     this.grid.forEach((id, i) => this.placeOnGrid(this.cars.find(c => c.id === id), i));
     this.session = 'race';
+    this.state = 'race_running';
     this.phase = 'lights';
     this.phaseT = 3.5;
     this.clock = 0;
@@ -265,14 +238,15 @@ class Game {
     this.mechFail = 0;
     this.finishOrder = [];
     this.endTimer = -1;
-    this.msg('正赛：五红灯熄灭即起步！', '#ffd23f', 3);
+    this.msg('正赛：随机发车！五红灯熄灭即起步！', '#ffd23f', 3);
   }
 
   resetCar(c) {
     c.cond = 100; c.boostT = 0; c.state = 'race'; c.pitT = 0; c.pitCool = 0;
-    c.speed = 0; c.lap = 0; c.lapStartT = 0; c.bestLap = 0; c.qualiTime = 0;
+    c.speed = 0; c.lap = 0; c.lapStartT = 0; c.bestLap = 0;
     c.finished = false; c.finishOrder = -1; c.hitCd = 0; c.wallCd = 0; c.wallHot = false; c.aiOffset = 0;
     c.pitPhase = null; c.pitSeg = 0; c.pitIn = null; c.pitOut = null;
+    c.overtakeOn = false; c.otAllowed = false; c.otZone = -1;
     c.s = 0; c.pos = 1; c.gapAhead = 0; c.gapBehind = 0; c.steerVis = 0; c.aiLean = 0;
   }
 
@@ -295,17 +269,11 @@ class Game {
       if (this.phaseT <= 0) {
         this.phase = 'go';
         this.goTime = this.clock;
-        this.msg(this.session === 'race' ? '五灯灭 —— 出发！！' : '计时开始！', '#4ade80', 1.5);
+        this.msg('五灯灭 —— 出发！！', '#4ade80', 1.5);
       }
       return;
     }
     this.clock += dt;
-
-    // 排位赛兜底：玩家报废或超时
-    if (this.session === 'quali') {
-      if (this.player.state === 'retired') { this.qualiAbort -= dt; if (this.qualiAbort <= 0) { this.finishQuali(); return; } }
-      if (this.clock > 200) { this.finishQuali(); return; }
-    }
 
     // 旗语状态机
     this.updateFlags(dt);
@@ -330,6 +298,7 @@ class Game {
       }
       c.boostT = Math.max(0, c.boostT - dt);
       c.pitCool = Math.max(0, c.pitCool - dt);
+      this.updateOvertake(c);
       if (c.isPlayer) this.playerInput(c, dt); else this.aiInput(c, dt);
       // 性能衰减（正常行驶磨损）
       const mS = this.maxSpeed(c);
@@ -360,8 +329,37 @@ class Game {
   perf(c) { return (0.70 + 0.30 * (c.cond / 100)) * (c.boostT > 0 ? 1.05 : 1); }
   maxSpeed(c) {
     let m = CFG.BASE_MAX * this.perf(c);
-    if (!c.isPlayer) m *= (0.93 + 0.07 * c.skill) * (c.skill > 1 ? 1 : 1);
+    if (!c.isPlayer) m *= (0.93 + 0.07 * c.skill);
+    if (c.overtakeOn) m *= CFG.OVERTAKE_MULT;
     return m;
+  }
+
+  // 超车模式（现代 F1 规则简化版）：
+  // - 仅绿旗、非首圈、正赛中可用；
+  // - 在直道超车区起点检测与前一名的差距，≤ 1.0 秒才获得本区使用许可；
+  // - 玩家按住 空格/Shift 激活，刹车或离开超车区即关闭；AI 获得许可后自动使用。
+  updateOvertake(c) {
+    const t = this.track;
+    const zone = (t.otZoneOf) ? t.otZoneOf[c.idx] : -1;
+    const canUse = this.session === 'race' && this.flag === 'GREEN' &&
+      c.state === 'race' && !c.finished && c.lap > 1 && zone >= 0;
+    if (!canUse) {
+      c.overtakeOn = false; c.otAllowed = false; c.otZone = -1;
+      return;
+    }
+    if (c.otZone !== zone) {
+      // 进入新的超车区：在起点检测与前车差距
+      c.otZone = zone;
+      const ahead = this.ranking ? this.ranking[c.pos - 2] : null;
+      const gap = ahead ? (ahead.s - c.s) / 55 : Infinity;
+      c.otAllowed = gap > 0 && gap <= CFG.OVERTAKE_GAP;
+    }
+    if (c.isPlayer) {
+      c.overtakeOn = c.otAllowed && !!(keys[' '] || keys['Shift']) && !keys['ArrowDown'];
+      if (keys['ArrowDown']) c.otAllowed = false; // 刹车关闭，本超车区剩余路段不可再用
+    } else {
+      c.overtakeOn = c.otAllowed;
+    }
   }
 
   playerInput(c, dt) {
@@ -370,7 +368,8 @@ class Game {
     if (keys['ArrowLeft']) steer -= 1;
     if (keys['ArrowRight']) steer += 1;
     const mS = this.maxSpeed(c);
-    if (throttle) c.speed = Math.min(mS, c.speed + CFG.ACCEL * dt);
+    const acc = CFG.ACCEL * (c.overtakeOn ? CFG.OVERTAKE_ACCEL : 1);
+    if (throttle) c.speed = Math.min(mS, c.speed + acc * dt);
     else if (brake) c.speed = Math.max(0, c.speed - CFG.BRAKE * dt);
     else c.speed = Math.max(0, c.speed - CFG.DRAG * dt);
     c.hd += steer * CFG.TURN * dt * clamp(c.speed / 16, 0, 1);
@@ -420,7 +419,8 @@ class Game {
     while (want > Math.PI) want -= Math.PI * 2;
     while (want < -Math.PI) want += Math.PI * 2;
     const steer = clamp(want * 2.4, -1, 1);
-    if (c.speed < vT) c.speed = Math.min(vT, c.speed + CFG.ACCEL * dt);
+    const acc = CFG.ACCEL * (c.overtakeOn ? CFG.OVERTAKE_ACCEL : 1);
+    if (c.speed < vT) c.speed = Math.min(vT, c.speed + acc * dt);
     else c.speed = Math.max(vT, c.speed - CFG.BRAKE * 0.7 * dt);
     c.hd += steer * CFG.TURN * dt * clamp(c.speed / 16, 0, 1);
     c.steerVis += (steer - c.steerVis) * Math.min(1, dt * 6);
@@ -448,6 +448,7 @@ class Game {
     c.pitSeg = 0;
     c.pitT = 0;
     c.speed = 0;
+    c.overtakeOn = false; c.otAllowed = false; c.otZone = -1;
     if (c.isPlayer) this.msg('进站！驶入维修区…', '#ffd23f', 2);
   }
 
@@ -597,6 +598,7 @@ class Game {
   retire(c, bigHit) {
     c.cond = 0;
     c.state = 'retired';
+    c.overtakeOn = false; c.otAllowed = false; c.otZone = -1;
     // 残骸滑向最近的护墙一侧，避免堵死赛道
     const t = this.track;
     const side = Math.abs(c.off) > 0.5 ? Math.sign(c.off) : (Math.random() > 0.5 ? 1 : -1);
@@ -666,10 +668,6 @@ class Game {
         }
         c.lapStartT = this.clock;
         c.lap++;
-        if (c.isPlayer && this.session === 'quali' && c.lap >= 2) {
-          if (lapT > 30) c.qualiTime = lapT;
-          this.finishQuali(); return;
-        }
         if (this.session === 'race' && c.lap > this.totalLaps) {
           c.finished = true;
           c.finishOrder = this.finishOrder.length;
@@ -1137,7 +1135,7 @@ class Game {
     const W = this.canvas.width, H = this.canvas.height;
     if (hud) hud.clearRect(0, 0, W, H);
     if (!this.track) return;
-    if (hud && (this.state === 'quali_running' || this.state === 'race_running' || this.state === 'over')) {
+    if (hud && (this.state === 'race_running' || this.state === 'over')) {
       if (this.camMode === 'cockpit' && this.state !== 'over' && this.player.state !== 'pit') this.drawCockpitFrame(hud, W, H, this.player);
       this.drawHUD(hud, W, H);
       this.drawMinimap(hud, W, H, this.track);
@@ -1189,8 +1187,8 @@ class Game {
     ctx.font = '16px sans-serif'; ctx.fillStyle = '#9aa5b5';
     ctx.fillText(`/ ${this.ranking ? this.ranking.length : 20}`, 70, 40);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 20px Consolas,monospace';
-    const lapNo = this.session === 'quali' ? 'Q' : clamp(p.lap, 1, this.totalLaps);
-    const lapTot = this.session === 'quali' ? '' : '/' + this.totalLaps;
+    const lapNo = clamp(p.lap, 1, this.totalLaps);
+    const lapTot = '/' + this.totalLaps;
     ctx.fillText(`LAP ${lapNo}${lapTot}`, 120, 26);
     ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 26px Consolas,monospace';
     ctx.fillText(`${Math.round(p.speed * 5.2)} km/h`, 26, 62);
@@ -1222,6 +1220,23 @@ class Game {
     if (this.phase === 'lights') {
       ctx.fillStyle = '#e10600'; ctx.font = 'bold 44px sans-serif';
       ctx.fillText('● '.repeat(Math.max(1, Math.ceil(this.phaseT))) + ' 准备…', W / 2, H / 3);
+    }
+
+    // 超车模式提示
+    const otZone = t.otZoneOf ? t.otZoneOf[p.idx] : -1;
+    if (this.flag === 'GREEN' && this.session === 'race' && p.state === 'race' && !p.finished &&
+        p.lap > 1 && otZone >= 0) {
+      ctx.textAlign = 'center';
+      if (p.overtakeOn) {
+        ctx.fillStyle = '#4ade80'; ctx.font = 'bold 18px sans-serif';
+        ctx.fillText('⚡ 超车模式已激活', W / 2, H - 96);
+      } else if (p.otAllowed) {
+        ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 16px sans-serif';
+        ctx.fillText('超车模式可用 — 按住 空格 / Shift', W / 2, H - 96);
+      } else {
+        ctx.fillStyle = '#9aa5b5'; ctx.font = '14px sans-serif';
+        ctx.fillText('超车区：与前车差距需 ≤ 1.0s', W / 2, H - 96);
+      }
     }
 
     // 进站状态
@@ -1278,14 +1293,14 @@ class Game {
     if (this.lastTs == null) this.lastTs = ts;
     let dt = Math.min(0.1, (ts - this.lastTs) / 1000);
     this.lastTs = ts;
-    if (this.state === 'quali_running' || this.state === 'race_running') {
+    if (this.state === 'race_running') {
       this.accumulator += dt;
       const h = CFG.dt;
       let guard = 0;
       while (this.accumulator >= h && guard++ < 8) {
         this.step(h);
         this.accumulator -= h;
-        if (this.state !== 'quali_running' && this.state !== 'race_running') break;
+        if (this.state !== 'race_running') break;
       }
       // 消息计时
       for (const m of this.msgs) m.t -= dt;
@@ -1309,19 +1324,9 @@ document.getElementById('btn-cont').style.display = localStorage.getItem(CFG.SAV
 
 document.getElementById('btn-new').onclick = () => { localStorage.removeItem(CFG.SAVE_KEY); game.startSeason(false); };
 document.getElementById('btn-cont').onclick = () => game.startSeason(true);
-document.getElementById('btn-quali').onclick = () => { game.state = 'quali_running'; game.startQuali(); };
-document.getElementById('btn-race').onclick = () => { game.state = 'race_running'; game.startRace(); };
+document.getElementById('btn-race').onclick = () => game.startRace();
 document.getElementById('btn-next').onclick = () => { game.openWeekend(); };
 document.getElementById('btn-home').onclick = () => { game.state = 'menu'; game.track = null; showScreen('scr-menu'); document.getElementById('btn-cont').style.display = 'none'; };
-
-// 让 startQuali/startRace 里设置的状态与外层按钮设置保持一致：
-// startQuali/startRace 会把 state 覆盖掉，这里修正为运行态
-const _sq = game.startQuali.bind(game);
-game.startQuali = () => { _sq(); game.state = 'quali_running'; };
-const _sr = game.startRace.bind(game);
-game.startRace = () => { _sr(); game.state = 'race_running'; };
-document.getElementById('btn-quali').onclick = () => game.startQuali();
-document.getElementById('btn-race').onclick = () => game.startRace();
 
 window.addEventListener('keydown', e => {
   if ((e.key === 'c' || e.key === 'C') && game.renderer) {
