@@ -19,7 +19,7 @@ const CFG = {
   VSC_TIME: 3,
   RED_TIME: 6,
   POINTS: [25, 18, 15, 13, 10, 8, 6, 4, 2, 1],
-  SAVE_KEY: 'f1-season-save-v2',
+  SAVE_KEY: 'f1-season-save-v3',
 };
 
 const keys = {};
@@ -131,7 +131,7 @@ class Game {
       tm.d.forEach(([name, sk], di) => {
         const isPlayer = (tm.n === '绯红车队' && di === 1);
         const car = {
-          id: isPlayer ? 'player' : 'ai' + aiIdx,
+          id: isPlayer ? 'player' : 'ai' + (aiIdx++),
           name: isPlayer ? '你' : name,
           team: tm.n, color: tm.c, skill: isPlayer ? 1.0 : sk,
           isPlayer,
@@ -720,20 +720,31 @@ class Game {
       }
       c.s = (c.lap - 1) * t.length + t.cum[c.idx];
     }
-    // 名次
-    const order = this.cars.slice().sort((a, b) => {
+    // 名次：完赛与仍在比赛的车辆按成绩排名；报废车辆单独归类在末尾，不参与名次和积分
+    const running = [], dnf = [];
+    for (const c of this.cars) {
+      if (c.state === 'retired' && !c.finished) dnf.push(c);
+      else running.push(c);
+    }
+    running.sort((a, b) => {
       if (a.finished && b.finished) return a.finishOrder - b.finishOrder;
       if (a.finished) return -1;
       if (b.finished) return 1;
       return b.s - a.s;
     });
-    order.forEach((c, i) => {
+    dnf.sort((a, b) => b.s - a.s);
+    running.forEach((c, i) => {
       c.pos = i + 1;
-      const ahead = order[i - 1], behind = order[i + 1];
+      const ahead = running[i - 1], behind = running[i + 1];
       c.gapAhead = ahead ? (ahead.s - c.s) / 55 : 0;
       c.gapBehind = behind ? (c.s - behind.s) / 55 : 0;
     });
-    this.ranking = order;
+    dnf.forEach((c, i) => {
+      c.pos = running.length + i + 1;
+      c.gapAhead = 0; c.gapBehind = 0;
+    });
+    this.ranking = running;
+    this.dnfOrder = dnf;
   }
 
   checkRaceEnd(dt) {
@@ -751,11 +762,13 @@ class Game {
 
   endRace() {
     this.state = 'over';
-    const order = this.ranking;
+    const classified = (this.ranking || []).filter(c => !(c.state === 'retired' && !c.finished));
+    const dnf = (this.dnfOrder || []).filter(c => c.state === 'retired' && !c.finished);
+    const order = classified.concat(dnf);
     const t = this.track;
-    // AI 最快圈模拟
+    // AI 最快圈模拟（仅统计有成绩的车辆）
     let flCar = null, flTime = 1e9;
-    for (const c of order) {
+    for (const c of classified) {
       if (c.isPlayer) { if (c.bestLap > 0 && c.bestLap < flTime) { flTime = c.bestLap; flCar = c; } }
       else {
         const sim = c.bestLap > 0 ? c.bestLap : t.length / (CFG.BASE_MAX * c.skill * 0.82);
@@ -763,12 +776,17 @@ class Game {
       }
     }
     const pts = [];
-    order.forEach((c, i) => {
-      let p = c.state === 'retired' && !c.finished ? 0 : (CFG.POINTS[i] || 0);
+    classified.forEach((c, i) => {
+      let p = CFG.POINTS[i] || 0;
       if (flCar === c && p > 0) p += 1;
       pts.push(p);
       this.season.pts[c.id] = (this.season.pts[c.id] || 0) + p;
     });
+    // 报废车辆不得分
+    for (const c of dnf) {
+      pts.push(0);
+      this.season.pts[c.id] = this.season.pts[c.id] || 0;
+    }
     this.season.raceIdx++;
     const last = this.season.raceIdx >= TRACKS.length;
     localStorage.setItem(CFG.SAVE_KEY, JSON.stringify(this.season));
@@ -783,15 +801,16 @@ class Game {
       return;
     }
     document.getElementById('rr-title').textContent = `${t.name} · 正赛成绩`;
-    const lead = order[0];
-    const html = order.map((c, i) => {
-      let gap;
-      if (i === 0) gap = '冠军';
-      else if (c.state === 'retired' && !c.finished) gap = '报废 DNF';
-      else gap = '+' + Math.max(0, (lead.s - c.s) / 55).toFixed(1) + 's';
+    const lead = classified[0] || order[0];
+    const htmlClassified = classified.map((c, i) => {
+      const gap = i === 0 ? '冠军' : '+' + Math.max(0, (lead.s - c.s) / 55).toFixed(1) + 's';
       return `<div class="row${c.isPlayer ? ' me' : ''}"><span>${i + 1}. ${c.name} · ${c.team}</span><span>${gap}${pts[i] ? ` &nbsp;+${pts[i]}分` : ''}</span></div>`;
     }).join('');
-    document.getElementById('rr-table').innerHTML = html;
+    const htmlDnf = dnf.map((c) => {
+      const laps = Math.max(0, c.lap - 1);
+      return `<div class="row dnf"><span>DNF ${c.name} · ${c.team}</span><span>报废（完成 ${laps} 圈）</span></div>`;
+    }).join('');
+    document.getElementById('rr-table').innerHTML = htmlClassified + htmlDnf;
     showScreen('scr-rresult');
   }
 
@@ -1126,7 +1145,7 @@ class Game {
     }
     this.updateCrew(dt);
     const p = this.player;
-    const focus = (p.state === 'retired' && this.session === 'race' && this.ranking) ? this.ranking[0] : p;
+    const focus = (p.state === 'retired' && this.session === 'race' && this.ranking && this.ranking[0]) ? this.ranking[0] : p;
     const fx = Math.cos(focus.hd), fy = Math.sin(focus.hd);
     let px, py, pz, lx, ly, lz, fovT;
     const cockpit = this.camMode === 'cockpit' && p.state !== 'pit';
